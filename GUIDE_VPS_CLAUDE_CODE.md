@@ -5,6 +5,7 @@
 > **Contexte technique visible à l'écran :** Claude Code Desktop (modèle affiché « Opus 5.5 », effort « Élevé »), plugin `hostinger@claude-plugins-official`, Hostinger hPanel, VPS KVM 2 (2 vCPU, 8 Go de RAM, 100 Go NVMe, France – Paris), Ubuntu 26.04.1 LTS (noyau `7.0.0-38`), Docker 29.1.3, Docker Compose 2.40.3, ufw, fail2ban, Caddy, Doppler, OVH (DNS), Cal.diy / image officielle `calcom/cal.com:v6.2.0`.
 > **Compagnon du guide :** les 40 captures d'écran extraites de la vidéo sont dans le dossier [`captures-vps-claude-code/`](captures-vps-claude-code/). Les horodatages sont donnés dans l'[annexe](#annexe--index-des-captures).
 > **Guide complémentaire :** pour l'approche « classique » (Hetzner + Coolify, sans agent IA), voir [`GUIDE_HETZNER_COOLIFY.md`](GUIDE_HETZNER_COOLIFY.md).
+> **Comparatif des hébergeurs :** prix, ressources et écosystème Hostinger vs Hetzner dans [`BENCHMARK_HOSTINGER_HETZNER.md`](BENCHMARK_HOSTINGER_HETZNER.md).
 
 ---
 
@@ -23,6 +24,7 @@
 11. [Déployer une application open source : Cal.diy (ex-Cal.com)](#11-déployer-une-application-open-source-caldiy-ex-calcom)
 12. [Coûts et limites observés](#12-coûts-et-limites-observés)
 13. [Bonnes pratiques et check-list](#13-bonnes-pratiques-et-check-list)
+14. [Migrer un serveur Hostinger vers Hetzner en gardant applications et données](#14-migrer-un-serveur-hostinger-vers-hetzner-en-gardant-applications-et-données)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -173,7 +175,7 @@ Ce que montre le panier de la démo :
 ### 4.5 Alternatives à Hostinger
 
 - **OVH** : l'auteur y gère justement son nom de domaine `cal.shubham-sharma.fr` ; un VPS OVH fonctionne de la même façon, à condition de connecter l'agent en SSH ou via un connecteur adapté.
-- **Hetzner** : c'est l'objet du [guide compagnon](GUIDE_HETZNER_COOLIFY.md) (CX22 ≈ 4,55 €/mois TTC, CX43 ≈ 16,49 €/mois TTC) ; moins cher que le KVM 2 mais le plugin Hostinger/MCP de cette vidéo n'existe pas chez Hetzner — on passe alors par la méthode SSH + agent.
+- **Hetzner** : c'est l'objet du [guide compagnon](GUIDE_HETZNER_COOLIFY.md) (CX22 ≈ 4,55 €/mois TTC, CX43 ≈ 16,49 €/mois HT) ; moins cher sur la durée que le KVM 2 mais le plugin Hostinger/MCP de cette vidéo n'existe pas chez Hetzner — on passe alors par la méthode SSH + agent. Comparatif chiffré dans [`BENCHMARK_HOSTINGER_HETZNER.md`](BENCHMARK_HOSTINGER_HETZNER.md) ; procédure de déménagement en [section 14](#14-migrer-un-serveur-hostinger-vers-hetzner-en-gardant-applications-et-données).
 - Le plugin **Hostinger** et le serveur MCP associé sont spécifiques à Hostinger : sur un autre hébergeur, demandez simplement à Claude Code de se connecter en SSH (avec votre clé) ou de créer un playbook Ansible/uv.
 
 ---
@@ -600,6 +602,232 @@ La vidéo revient ensuite sur le tableau blanc pour élargir le propos : au-del�
 12. **Ressources** : swap activé ou plan supérieur si build local ; sinon image officielle.
 13. **Sauvegardes** : snapshots Hostinger + dumps de base réguliers ; testez une restauration.
 14. **Revue humaine** : relisez les actions de l'agent avant de cliquer « Oui, vas-y ».
+
+---
+
+## 14. Migrer un serveur Hostinger vers Hetzner en gardant applications et données
+
+Objectif : déplacer les applications et **toutes leurs données** (bases, volumes, fichiers, secrets) d'un VPS Hostinger (hPanel) vers un serveur Hetzner Cloud, sans réinstaller de zéro et sans perdre d'utilisateurs, de rendez-vous ou de fichiers. On ne copie pas le disque brut (impossible entre deux hébergeurs) : on **sauvegarde, on recrée à l'identique sur Hetzner, on restaure, puis on bascule le DNS**.
+
+> **Durée et coupure :** la préparation se fait à chaud sans interruption ; la bascule finale (gel des écritures → derniers dumps → DNS) prend en général **15 à 60 minutes** selon la taille des données et le TTL DNS. L'ancien serveur Hostinger reste intact au moins 48 à 72 h comme filet de sécurité.
+
+### 14.1 Inventaire du serveur source (Hostinger)
+
+Avant de toucher à quoi que ce soit, listez tout ce qui tourne et ce qui doit être conservé. Depuis Claude Code connecté en SSH au VPS Hostinger (ou via le plugin Hostinger) :
+
+```bash
+# Conteneurs, images, réseaux, volumes et tailles
+docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
+docker compose ls
+docker volume ls
+df -h && du -sh /var/lib/docker/volumes/* 2>/dev/null
+
+# Fichiers de déploiement et configuration
+find /opt /srv /home /root -maxdepth 3 \( -name "docker-compose*.yml" -o -name "compose*.yaml" -o -name "Caddyfile" -o -name ".env*" \) 2>/dev/null
+crontab -l 2>/dev/null; systemctl list-units --type=service --state=running | grep -v "systemd\|dbus\|ssh\|cron"
+
+# Réseau et sécurité
+ufw status numbered
+ss -tulpn | grep LISTEN
+```
+
+À noter dans un tableau :
+
+| À inventorier | Pourquoi |
+|---|---|
+| Domaines et sous-domaines (`cal.exemple.fr`, etc.) | Chaque enregistrement DNS **A** est à repointer vers l'IP Hetzner |
+| Images Docker et **versions/tags précises** | Éviter que `latest` change entre-temps ; noter les digests (`docker inspect --format '{{.Config.Image}}' <conteneur>`) |
+| Bases de données | PostgreSQL, MySQL/MariaDB, Redis, SQLite : à dumper séparément des volumes |
+| Volumes nommés / bind mounts | Uploads, stockage Supabase, données Cal.com, média Umami… |
+| Secrets | Fichiers `.env`, Doppler (`stg_calcom`…), clés SMTP |
+| Reverse proxy et certificats | `Caddyfile` (ou configuration Traefik/Traefik labels de Coolify) |
+| Ports exposés | Confirmer que seuls 22/80/443 sont publics et que les apps écoutent sur `127.0.0.1` |
+| Tâches planifiées | Cron, systemd timers, jobs de sauvegarde |
+
+Prompt Claude Code possible :
+
+```
+Fais l'inventaire complet de ce serveur : conteneurs, images et versions,
+volumes avec leur taille, bases de données, fichiers compose/.env/Caddyfile,
+crons, ports ouverts. Écris-le dans /root/inventaire.md et propose un plan
+de sauvegarde pour tout restaurer sur un autre serveur.
+```
+
+### 14.2 Préparer le serveur Hetzner cible
+
+1. **Choisir le plan** : restez en **x86_64** (CX/CPX) pour rester compatible avec les images amd64 (Supabase, cal.diy). Dimensionnement : CX33 (4 vCPU / 8 Go / 80 Go) pour reprendre un KVM 2 sans marge, **CX43 (8 vCPU / 16 Go / 160 Go)** si vous empilez plusieurs applications (voir grille dans le [guide 1](GUIDE_HETZNER_COOLIFY.md#131-préparer-le-serveur-le-dns-et-les-sous-domaines)).
+2. **Créer le serveur** dans le projet Hetzner Cloud : localisation proche de vos utilisateurs (Nuremberg/Falkenstein/Helsinki ; pas de Paris chez Hetzner), image **Ubuntu 26.04 LTS** (idéalement la même version que la source), **clé SSH** ajoutée, IPv4 publique. Ajoutez le **Cloud Firewall** (22, 80, 443) — il ne remplace pas `ufw` (Docker publie les ports en contournant ufw), mais limite déjà l'extérieur.
+3. **Provisionner le socle** comme sur Hostinger (section 10) : utilisateur `root` par clé SSH, `ufw` (22/80/443), `fail2ban`, Docker + Compose (même versions majeures que la source), swap si build local, `git`, `rsync`, `curl`.
+4. **Installer l'outillage de migration** : `rsync`, `tar`, `gzip`, éventuellement `restic`/`rclone` pour un stockage hors site.
+5. Si vous utilisez **Coolify**, réinstallez sur Hetzner **la même version** que sur Hostinger (script d'installation Coolify, voir guide 1) — vous choisirez en 14.7 entre restauration complète et redéploiement propre.
+
+Pour toute la préparation, demandez à Claude Code de se connecter **en SSH** au nouveau serveur (le plugin Hostinger ne gère que les VPS Hostinger ; chez Hetzner, on utilise SSH ou l'API `hcloud`) :
+
+```
+Crée-moi un fichier de connexion SSH pour le serveur Hetzner <IP> (clé ~/.ssh/hetzner).
+Ensuite, prépare-le comme le serveur Hostinger : ufw 22/80/443, fail2ban,
+SSH par clé uniquement, Docker + Compose versions identiques, swap si < 16 Go.
+```
+
+### 14.3 Sauvegarder toutes les données sur Hostinger (à chaud, une première fois)
+
+Créez un dossier de sauvegarde horodaté, par exemple `/root/migration-$(date +%F)/`, avec les sous-dossiers `db/`, `volumes/`, `config/`.
+
+**a) Bases de données** — dump logique, toujours préférable à une copie de fichiers de données à chaud :
+
+```bash
+# PostgreSQL (une base ou toutes)
+docker exec <conteneur_pg> pg_dump -U postgres -Fc <base> > db/<base>.dump
+docker exec <conteneur_pg> pg_dumpall -U postgres | gzip > db/pg_all.sql.gz
+
+# MySQL / MariaDB
+docker exec <conteneur_mysql> sh -c 'mysqldump --single-transaction --routines --triggers --all-databases -uroot -p"$MYSQL_ROOT_PASSWORD"' | gzip > db/mysql_all.sql.gz
+
+# Redis : dump RDB si des données doivent être conservées
+docker exec <conteneur_redis> redis-cli SAVE && docker cp <conteneur_redis>:/data/dump.rdb db/redis.rdb
+
+# SQLite (copier le fichier après avoir arrêté l'app, ou via .backup)
+```
+
+**b) Volumes Docker** (uploads, stockage Supabase/Cal.com, données Umami éventuelles) :
+
+```bash
+for v in $(docker volume ls -q); do
+  docker run --rm -v "$v":/src:ro -v /root/migration:/backup alpine \
+    tar czf "/backup/volumes/$(echo "$v" | tr '/' '_').tar.gz" -C /src .
+done
+```
+
+Pour les bind mounts (`/opt/app/data`, `/var/www/...`), un simple `tar czf config/app-data.tar.gz -C /opt/app data` ou `rsync -a` suffit.
+
+**c) Configuration** : fichiers `docker-compose*.yml`, `.env` (à conserver en `chmod 600`), `Caddyfile`, Dockerfiles éventuels, unités systemd, crontabs, et le dossier projet complet (`/opt/<app>`, `/srv/<app>`). Pour **Coolify**, sauvegardez aussi sa propre base et sa configuration (voir 14.7).
+
+**d) Vérifiez les archives** (`tar tzf`, `gzip -t`) et copiez tout **hors site** (Hetzner Storage Box, S3, `restic`/`rclone`) : une sauvegarde qui ne vit que sur le serveur à migrer n'est pas une sauvegarde.
+
+> **Spécificités Supabase** (si vous l'hébergez) : le dump PostgreSQL seul ne contient pas les fichiers du **Storage** (ils sont dans un volume) ni forcément les rôles/extensions. Sauvegardez la base + le volume de stockage + `.env`, et suivez la procédure de sauvegarde/restauration du [guide 1](GUIDE_HETZNER_COOLIFY.md#17-sauvegarder-et-restaurer-les-données-de-chaque-application) pour le remontage complet.
+
+### 14.4 Transférer les sauvegardes vers Hetzner
+
+```bash
+# Depuis Hostinger vers Hetzner (clé SSH dédiée conseillée)
+rsync -avP --numeric-ids -e "ssh -i ~/.ssh/hetzner" \
+  /root/migration/ root@<IP_HETZNER>:/root/migration/
+
+# Contrôle d'intégrité
+cd /root/migration && sha256sum $(find . -type f) > SHA256SUMS
+ssh -i ~/.ssh/hetzner root@<IP_HETZNER> "cd /root/migration && sha256sum -c SHA256SUMS"
+```
+
+`--numeric-ids` évite que les UID/GID numériques (postgres 999, www-data 33, etc.) soient écrasés lors de la copie.
+
+### 14.5 Restaurer sur Hetzner et tester avant la bascule
+
+1. **Recréer l'arborescence et les volumes** avec les mêmes noms de projet Compose : placez le `docker-compose.yml` dans le même chemin relatif (ex. `/opt/calcom`), ce qui garantit des volumes `<projet>_<service>` identiques. Sinon, déclarez `name:` dans le compose ou renommez les volumes (`docker volume create --name <vol>` puis extraction) :
+
+```bash
+docker volume create <volume>
+docker run --rm -v <volume>:/dst -v /root/migration/volumes:/backup alpine \
+  sh -c 'tar xzf /backup/<volume>.tar.gz -C /dst'
+```
+
+2. **Restaurer les bases** : démarrez uniquement les conteneurs de base de données (ou la base avec l'application arrêtée), puis :
+
+```bash
+# PostgreSQL
+docker exec -i <conteneur_pg> pg_restore -U postgres -d <base> --no-owner < db/<base>.dump
+# ou pour un dumpall :
+gunzip -c db/pg_all.sql.gz | docker exec -i <conteneur_pg> psql -U postgres
+
+# MySQL / MariaDB
+gunzip -c db/mysql_all.sql.gz | docker exec -i <conteneur_mysql> mysql -uroot -p"$MYSQL_ROOT_PASSWORD"
+```
+
+Vérifiez ensuite : `\l` / `SHOW DATABASES`, nombre de lignes des tables importantes, présence des fichiers uploadés dans les volumes, et les rôles/owner attendus.
+
+3. **Redéployer les applications** : clonez le dépôt au **même commit** ou réutilisez la même image taguée, remettez les `.env` (`chmod 600`, `chown` adapté), le `Caddyfile`, puis `docker compose up -d`. Pour **Cal.diy** : l'URL publique est intégrée au build ; comme le domaine ne change pas, l'image construite reste valable — mais si vous switchiez un jour l'image officielle `calcom/cal.com:v6.2.0`, les données de base reprennent comme prévu. Les services doivent continuer d'écouter sur `127.0.0.1`.
+
+4. **Tester avant de toucher au DNS** :
+
+```bash
+# Test applicatif local en contournant le reverse proxy
+curl -I http://127.0.0.1:3000
+curl -H "Host: cal.exemple.fr" -I http://127.0.0.1:3000
+
+# Test à travers Caddy en forçant la résolution vers l'IP Hetzner
+curl --resolve cal.exemple.fr:443:<IP_HETZNER> -I https://cal.exemple.fr
+```
+
+Le dernier test peut échouer sur le certificat tant que le DNS pointe encore vers Hostinger : Caddy ne peut pas forcément valider le challenge ACME. Contentez-vous des tests locaux avant la bascule, ou servez un certificat temporaire (auto-signé / Let's Encrypt staging) — ne faites pas de nombreux essais de certificat réels, Let's Encrypt limite les certificats renouvelés pour un même domaine.
+
+### 14.6 Bascule finale (coupure contrôlée)
+
+Préparez la fenêtre à l'avance et abaissez le **TTL DNS** à 60–300 s au moins 24 h avant (cela réduit la propagation lors du changement d'IP).
+
+1. **Geler les écritures sur Hostinger** : passez l'application en maintenance ou `docker compose stop` pour les conteneurs applicatifs (les volumes restent intacts). Idéalement, basculez le DNS pour une plage horaire creuse et prévenez les utilisateurs.
+2. **Dernier différentiel** : refaites les dumps de bases (les données ont évolué depuis 14.3), les volumes modifiés, et `rsync` le delta vers Hetzner.
+3. **Restaurer le dernier delta** sur Hetzner, puis démarrer toute la stack (`docker compose up -d`, ou les applications dans Coolify). Vérifiez les logs (`docker compose logs -f`) et les tests locaux de 14.5.
+4. **Repointez le DNS** : mettez à jour chaque enregistrement **A** concerné vers l'IPv4 Hetzner — dans hPanel/registrar ou, comme dans la vidéo 2, en demandant à Claude Code de charger le skill du fournisseur (`/ovh`, Cloudflare…) pour modifier la zone. Si les sous-domaines sont gérés par le fournisseur de domaine offert Hostinger, utilisez sa zone DNS : rien n'oblige à changer de registrar, seule l'IP change.
+5. **Vérifiez la propagation** : `dig +short cal.exemple.fr @1.1.1.1` et `@8.8.8.8` doivent renvoyer l'IP Hetzner.
+6. **Caddy obtient automatiquement** de nouveaux certificats Let's Encrypt (les noms de domaine n'ont pas changé ; l'ancien certificat et sa clé peuvent aussi être copiés depuis le volume Caddy si vous voulez éviter une réémission).
+7. **Tests fonctionnels** : ouverture HTTPS, connexion admin, création d'un enregistrement/rendez-vous (test d'écriture), téléchargement d'un fichier uploadé, envoi d'e-mail si SMTP configuré, webhooks/API (pensez à mettre à jour les listes blanches d'IP et les `AA`/DNS si pointés en dur), stats Umami, etc.
+
+En cas de problème bloquant : **rollback immédiat** = remettre les enregistrements A sur l'IP Hostinger, redémarrer les conteneurs source (`docker compose start`). Tant que vous n'avez pas supprimé Hostinger, ce retour arrière prend le temps de la propagation DNS.
+
+### 14.7 Cas particulier : Coolify
+
+Si les applications sont gérées par **Coolify** sur Hostinger, deux approches :
+
+| Approche | Quand | Étapes clés |
+|---|---|---|
+| **A. Redéploiement propre (recommandée)** | Apps versionnées dans Git, peu de réglages manuels | 1) Installer Coolify **même version** sur Hetzner ; 2) reconnecter Coolify à son serveur local (Clé SSH gérée par Coolify, IP mise à jour) ; 3) recréer les projets/apps depuis Git ou `docker compose` ; 4) déployer une première fois pour créer les volumes, puis y restaurer les données (dumps + volumes) selon 14.5 ; 5) vérifier domaines/Traefik et HTTPS. |
+| **B. Restauration complète (lift & shift)** | Beaucoup d'apps/réglages à conserver à l'identique | Sauvegarder sur Hostinger : base `coolify-db` (`docker exec coolify-db pg_dump -U coolify ...`), dossier `/data/coolify` (dont `/data/coolify/source/.env` avec `APP_KEY`), et volumes des applications + dumps. Installer Coolify sur Hetzner, restaurer `coolify-db` + `/data/coolify` (même chemin), puis redémarrer les conteneurs Coolify ; mettre à jour l'IP du serveur local dans Coolify et relancer les proxies. |
+
+**Pièges Coolify à connaître :**
+
+- Le fichier `.env` de Coolify (`/data/coolify/source/.env`) contient la clé `APP_KEY` qui **chiffre les variables d'environnement stockées en base** : sans lui, restaurer `coolify-db` ne suffit pas à récupérer les secrets des applications.
+- Les volumes Docker des applications Coolify portent des noms liés au projet/identifiant interne : restaurez les données dans les volumes recréés par Coolify (approche A) plutôt que de deviner les noms.
+- Les certificats et la configuration du proxy (Traefik) sont gérés par Coolify : après changement d'IP, vérifiez que les certificats sont réémis et que les URLs des applications n'utilisent pas l'ancienne IP.
+- La base `coolify-db` contient aussi les clés SSH/paramètres du « localhost » (serveur intégré) : après restauration, vérifiez que Coolify voit bien son serveur et ses applications (`Settings` / `Servers`), sinon approche A.
+
+### 14.8 Check-list post-migration et décommissionnement
+
+- [ ] DNS : tous les sous-domaines pointent vers l'IP Hetzner (`dig`), TTL remis à 3600 après validation.
+- [ ] HTTPS valide sur chaque domaine (certificats émis, renouvellement automatique Caddy/Traefik).
+- [ ] Conteneurs `healthy`, redémarrage automatique (`restart: unless-stopped`), aucune erreur dans les logs.
+- [ ] Bases : comptages/tables vérifiés, écritures et lectures OK depuis l'interface.
+- [ ] Fichiers/volumes : uploads anciens et nouveaux accessibles.
+- [ ] SMTP, crons, webhooks, intégrations (API externes) revisités.
+- [ ] Sécurité : SSH par clé uniquement, `ufw` 22/80/443, fail2ban, Docker mis à jour, apps internes sur `127.0.0.1`, Cloud Firewall Hetzner en place.
+- [ ] Sauvegardes : backups automatiques Hetzner (+20 %) ou snapshots activés, dumps planifiés, **test de restauration** effectué.
+- [ ] Surveillance : uptime/monitoring pointé sur les nouvelles IP (ping/HTTP).
+- [ ] Si Coolify/apps lancés par Claude Code : reconnecter l'agent en SSH sur Hetzner (le plugin Hostinger ne gère pas Hetzner), créer un environnement Claude Code « Hetzner », documenter l'IP et les accès.
+- [ ] Après **7 jours** de fonctionnement stable et une dernière archive complète conservée hors ligne : résiliez/supprimez le VPS Hostinger (récupérez le domaine offert s'il doit être conservé et son transfert).
+
+### 14.9 Prompts Claude Code réutilisables
+
+```
+Inventorie le serveur Hostinger (<IP>) en SSH : conteneurs, images et versions,
+volumes, bases de données, .env, compose/Caddyfile, crons. Écris /root/inventaire.md
+et un script de sauvegarde complet vers /root/migration.
+```
+
+```
+Prépare le serveur Hetzner <IP> (clé ~/.ssh/hetzner) : Ubuntu à jour, SSH par clé,
+ufw 22/80/443, fail2ban, Docker + Compose, swap si nécessaire.
+```
+
+```
+Restaure sur Hetzner les volumes et bases du dossier /root/migration, démarre la stack,
+puis teste chaque application en local (curl 127.0.0.1 et en-tête Host) sans toucher au DNS.
+```
+
+```
+Prépare la bascule : gèle les applications sur Hostinger, refais les dumps et le rsync
+différentiel, restaure sur Hetzner, puis change l'enregistrement DNS A <domaine> vers <IP_HETZNER>
+via le skill du fournisseur DNS. Vérifie et fais un rapport.
+```
+
+> **À retenir :** une migration réussie n'est pas « copier le disque », c'est **sauvegarder proprement (dumps + volumes + secrets + configs), restaurer et tester sur la cible avant de basculer le DNS, puis garder l'ancien serveur comme retour arrière**. Avec Claude Code en SSH, l'inventaire, les sauvegardes et la restauration se scriptent en quelques prompts — mais relisez toujours les commandes qui touchent aux volumes et au DNS.
 
 ---
 
