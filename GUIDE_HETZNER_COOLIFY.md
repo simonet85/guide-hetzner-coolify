@@ -23,6 +23,7 @@
 12. [Récapitulatif express](#12-récapitulatif-express)
 13. [Ajouter les applications : Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Dub et Shlink](#13-ajouter-les-applications--supabase-umami-docuseal-excalidash-caldiy-dub-et-shlink)
 14. [Redimensionner le serveur CX22 vers CX43 sans perdre Coolify](#14-redimensionner-le-serveur-cx22-vers-cx43-sans-perdre-coolify)
+15. [Déployer une application avec Docker Compose et lui attribuer un domaine](#15-déployer-une-application-avec-docker-compose-et-lui-attribuer-un-domaine)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -882,6 +883,116 @@ Puis ouvrez l'interface Coolify et chaque URL d'application :
 ### 14.7 Coût
 
 La facturation Hetzner est horaire avec plafond mensuel : après bascule, vous êtes facturé au tarif **CX43** (16,49 € HT/mois, hors IPv4 et backups) au prorata, au lieu du tarif CX22. La coupure dure typiquement 5 à 15 minutes.
+
+---
+
+## 15. Déployer une application avec Docker Compose et lui attribuer un domaine
+
+### 15.1 Deux chemins pour créer la ressource
+
+| Chemin | Quand l'utiliser | Où modifier le compose |
+|---|---|---|
+| **Docker Compose Empty** (**+ New → Docker Based**) | Le compose est collé directement dans Coolify (pas de dépôt Git) | **Edit Compose File** dans la configuration du service |
+| **Public Repository** + Build strategy **Compose** | Le compose est dans un dépôt Git (mises à jour par commit/webhook) | Dans le dépôt Git (renseigner **Base Directory** + **Docker Compose Location**) |
+
+Avec **Docker Compose Empty**, Coolify crée un *service défini par l'utilisateur* (user-defined Service) : pas de webhooks ni de previews de branches, mais tout le reste (variables, domaines, stockage, logs, terminal) fonctionne comme pour un template.
+
+### 15.2 Docker Compose Empty : pas à pas
+
+1. Projet → environnement (ex. `production`) → **+ New** → **Docker Compose Empty**.
+2. Choisissez le **serveur** et la **destination**, puis collez le YAML dans **Docker Compose file**. Exemple minimal (application + base) :
+
+```yaml
+services:
+  app:
+    image: monimage/app:1.0
+    environment:
+      - DATABASE_URL=postgres://app:${SERVICE_PASSWORD_DB}@db:5432/app
+      - APP_SECRET=${SERVICE_PASSWORD_64_APPSECRET}
+    depends_on:
+      - db
+    restart: unless-stopped
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=app
+      - POSTGRES_PASSWORD=${SERVICE_PASSWORD_DB}
+      - POSTGRES_DB=app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+volumes:
+  db-data:
+```
+
+3. **Save** : Coolify analyse le YAML et crée la ressource (services détectés, variables d'environnement, stockage, domaines).
+4. Dans **Environment Variables**, complétez les `${...}` déclarées. Les variables magiques `SERVICE_PASSWORD_*`, `SERVICE_USER_*`, etc. sont générées automatiquement (voir 15.4).
+5. **Deploy** → suivez **Deployment Logs** jusqu'au statut **Running** (et healthchecks verts).
+
+### 15.3 Règles d'écriture du compose
+
+- **N'écrivez pas de section `ports:`** (sauf besoin très particulier) : elle publierait le port directement sur l'hôte et contournerait le proxy. Les services se parlent par leur nom (`db:5432`) sur le réseau interne créé par Coolify.
+- Pour être accessible de l'extérieur, l'application doit écouter sur `0.0.0.0` dans le conteneur (pas seulement `127.0.0.1`).
+- Les volumes nommés (`db-data`) sont gérés par Coolify et visibles dans **Persistent Storage** ; pensez à les sauvegarder.
+- Si un service n'a pas de clé `restart`, Coolify ajoute `restart: unless-stopped` par défaut ; pour une tâche unique (migration/seed), mettez `restart: "no"`.
+- Les variables `${VAR}` du YAML deviennent des variables éditables dans Coolify ; `${VAR:-défaut}` crée la variable avec une valeur initiale ; `${VAR:?}` la rend obligatoire avant déploiement.
+
+### 15.4 Variables magiques générées par Coolify
+
+Coolify génère domaine, identifiants et secrets à partir des noms de variables :
+
+| Motif | Valeur générée |
+|---|---|
+| `SERVICE_URL_<SERVICE>_<PORT>` | URL complète (avec `https://`) routée vers le service et son port interne |
+| `SERVICE_FQDN_<SERVICE>_<PORT>` | Nom de domaine seul (sans schéma) |
+| `SERVICE_USER_<ID>` / `SERVICE_PASSWORD_<ID>` | Identifiant / mot de passe aléatoires (32 car.) |
+| `SERVICE_PASSWORD_64_<ID>` | Mot de passe de 64 caractères |
+| `SERVICE_BASE64_<ID>` / `SERVICE_HEX_<ID>` | Chaîne aléatoire (clé API, secret) |
+
+Dans le nom d'une variable de domaine, le service Compose s'écrit en majuscules avec `-` et `.` remplacés par `_` (ex. `my-api` → `MY_API_3000`). Le dernier segment numérique est le port interne du conteneur.
+
+### 15.5 Attribuer un nom de domaine
+
+**Étape A — DNS.** Chez votre registrar/DNS, créez un enregistrement **A** : `app.exemple.com` → IPv4 de votre serveur Hetzner. Sans domaine personnalisé, Coolify génère une URL `https://…sslip.io` pour tester.
+
+**Étape B — Déclarer le domaine dans Coolify.**
+
+1. Ouvrez la ressource → onglet **Domains** → **Add domain**.
+2. Choisissez le **Service** qui reçoit le trafic (ex. `app`, `frontend`…).
+3. Saisissez l'URL avec **le port interne du conteneur** en suffixe :
+   - port interne 3000 → `https://app.exemple.com:3000`
+   - port interne 8080 → `https://excalidash.exemple.com:8080`
+   - port interne 80 → `https://app.exemple.com` (sans suffixe)
+4. Facultatif : un **chemin** (ex. `https://exemple.com/app:3000`).
+5. **Save** puis **Deploy / Redeploy**.
+
+Le suffixe `:3000` ou `:8080` n'est **pas** le port public visité : le navigateur utilise toujours `https://app.exemple.com` (ports 80/443). Ce suffixe indique uniquement à Traefik vers quel port **du conteneur** router la requête. Coolify configure Traefik et Let's Encrypt : le certificat HTTPS est délivré automatiquement dès que le DNS pointe sur le serveur.
+
+**Méthode alternative — variable magique dans le compose.** Dans le service concerné, ajoutez dans `environment:` :
+
+```yaml
+services:
+  frontend:
+    image: zimengxiong/excalidash-frontend:0.7.0
+    environment:
+      - SERVICE_FQDN_FRONTEND_8080
+```
+
+ou, avec votre domaine explicite :
+
+```yaml
+      - SERVICE_URL_FRONTEND_8080=https://excalidash.exemple.com
+```
+
+Coolify génère l'URL (ou utilise celle fournie), la rend visible dans **Environment Variables** et crée le routage vers le port 8080. C'est le mécanisme utilisé par les templates (Umami, DocuSeal…) et la recette ExcaliDash : `SERVICE_URL_FRONTEND` peut ensuite être réutilisée dans une autre variable (ex. `FRONTEND_URL`).
+
+### 15.6 Vérifier et dépanner
+
+- **Plusieurs domaines** : ajoutez plusieurs entrées dans **Domains** pour le même service (autant de certificats gérés).
+- **Plusieurs services publics** (ex. frontend + API) : une entrée **Add domain** par service, chacune avec son sous-domaine et son port interne.
+- **« No Available Server »** : vérifiez que le service est *Running*, que le port interne indiqué est le bon, que l'application écoute sur `0.0.0.0`, et consultez **Deployment Logs** / **Runtime Logs**.
+- **Application Git + Compose** : les domaines se configurent de la même façon dans **Domains** ; Coolify les ajoute via des labels proxy au déploiement.
+- **URL publique connue de l'application** (redirections OAuth, liens dans les emails) : renseignez-la explicitement dans les variables d'environnement (ex. `NEXT_PUBLIC_WEBAPP_URL=https://app.exemple.com`, `HOST=https://app.exemple.com`) en plus du domaine déclaré.
+- **Exemple concret (ExcaliDash)** : compose collé en **Docker Compose Empty** → **Domains → Add domain** → service `frontend`, URL `https://excalidash.exemple.com:8080` → Deploy. Le backend reste interne sur 8000.
 
 ---
 
