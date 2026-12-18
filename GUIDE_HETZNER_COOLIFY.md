@@ -22,6 +22,7 @@
 11. [Après la vidéo : bonnes pratiques pour la production](#11-après-la-vidéo--bonnes-pratiques-pour-la-production)
 12. [Récapitulatif express](#12-récapitulatif-express)
 13. [Ajouter les applications : Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Dub et Shlink](#13-ajouter-les-applications--supabase-umami-docuseal-excalidash-caldiy-dub-et-shlink)
+14. [Redimensionner le serveur CX22 vers CX43 sans perdre Coolify](#14-redimensionner-le-serveur-cx22-vers-cx43-sans-perdre-coolify)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -550,7 +551,7 @@ Le CX22 de la vidéo (2 vCPU / 4 Go / 40 Go) ne suffit pas : Supabase seul deman
 
 La gamme **Regular Performance** (CPX) est plus chère sans bénéfice ici (CPX32 8 Go : 30,49 € HT ; CPX42 16 Go : 59,49 € HT). La gamme a évolué depuis la vidéo (CX22 remplacé par CX23, tarifs revus) : vérifiez le prix affiché à la commande.
 
-**Passer du CX22 au CX43** : console Hetzner → serveur → **Power off** → onglet **Rescale / Resize** → choisir **CX43** → confirmer. Le disque est étendu, les données et Coolify sont conservées ; relancer le serveur. (Alternative : snapshot puis nouveau serveur.)
+**Passer du CX22 au CX43** : l'opération conserve toutes les données (disque, Coolify, volumes Docker) ; procédure détaillée pas à pas en [section 14](#14-redimensionner-le-serveur-cx22-vers-cx43-sans-perdre-coolify).
 
 #### Sous-domaines DNS
 
@@ -807,6 +808,80 @@ Le template **Shlink** (liens courts + statistiques + API + QR codes) est dans l
 | Dub Cloud (si retenu) | 0 € (Free) ou ≈ 28 € HT (~30 $) Pro/mois |
 
 **Total** : ≈ **17 – 20 € HT/mois** pour les 5 applications auto-hébergées + Coolify (≈ **20 – 24 € TTC** si TVA 20 % applicable à votre compte). Version économe **CX33 8 Go** : ≈ **9,5 – 11,5 € HT/mois**, mais peu de marge mémoire. Les prix Hetzner sont donnés hors TVA (la vidéo affichait 4,55 € TTC pour 3,79 € HT). Ajoutez le coût Dub Cloud uniquement si vous choisissez cette option à la place de Shlink.
+
+---
+
+## 14. Redimensionner le serveur CX22 vers CX43 sans perdre Coolify
+
+Le passage de **CX22** (2 vCPU / 4 Go / 40 Go) à **CX43** (8 vCPU / 16 Go / 160 Go) est une opération de **Rescale** (anciennement « Resize ») Hetzner : elle ne réinstalle pas le serveur. Le disque, `/data/coolify`, `/var/lib/docker/volumes`, les bases de données, l'IP publique, les DNS et les clés SSH sont **conservés**. Seules les ressources augmentent. Contraintes : le serveur doit être **éteint** pendant l'opération (coupure de quelques minutes) et le disque ne peut que grandir (pas de retour possible vers CX22).
+
+### 14.1 Sauvegardes de sécurité
+
+1. **Sauvegarder la configuration Coolify** :
+   ```bash
+   ssh root@<IP>
+   cat /data/coolify/source/.env
+   ```
+   Copiez le contenu dans votre gestionnaire de mots de passe (ou `scp root@<IP>:/data/coolify/source/.env .`).
+2. **Snapshot Hetzner** (optionnel mais recommandé) : console Hetzner → serveur → onglet **Snapshots** → **Create snapshot** (≈ 0,0143 €/Go/mois, quelques centimes pour 40 Go). À supprimer une fois le redimensionnement validé. Il permet de restaurer l'état exact en cas de problème.
+3. Vérifiez que les sauvegardes S3 Coolify (section 10) des éventuelles bases sont à jour.
+
+### 14.2 Arrêt propre du serveur
+
+Ne coupez pas brutalement l'alimentation : faites un arrêt système pour que Docker, Coolify et PostgreSQL s'arrêtent proprement.
+
+```bash
+ssh root@<IP>
+sudo shutdown -h now
+```
+
+Attendez dans la console Hetzner que le statut du serveur passe à **Off / Stopped** (la session SSH se ferme, c'est normal).
+
+### 14.3 Rescale vers CX43
+
+1. Console Hetzner → votre serveur → menu **Rescale** (ou **Resize** selon l'interface).
+2. Choisissez le plan **CX43** (8 vCPU / 16 Go / 160 Go, 16,49 € HT/mois) — même localisation et même architecture x86, donc compatible.
+3. Confirmez. Le disque passe de 40 à 160 Go et l'IP reste inchangée.
+4. Démarrez le serveur (**Power on**).
+
+### 14.4 Vérifications après redémarrage
+
+```bash
+ssh root@<IP>
+nproc                  # doit afficher 8
+free -h                # doit afficher ~16 Gi
+lsblk && df -h /
+```
+
+- **RAM / CPU** : immédiats, aucune action.
+- **Disque** : si `df -h /` affiche toujours 40 Go, développez la partition et le système de fichiers (fréquent sur les images cloud) :
+  ```bash
+  growpart /dev/sda 1     # remplacez sda1 par la partition réelle vue dans lsblk
+  resize2fs /dev/sda1     # si système de fichiers ext4
+  # ou : xfs_growfs /     # si XFS
+  ```
+  En cas de doute : `df -T /` donne le type de système de fichiers.
+
+### 14.5 Vérifier Coolify et les applications
+
+```bash
+docker ps                # conteneurs Coolify, Traefik, bases et services doivent être Up
+```
+
+Puis ouvrez l'interface Coolify et chaque URL d'application :
+
+- Coolify retrouve exactement ses projets, ressources et volumes (rien à réinstaller ni reconnecter) ;
+- les certificats HTTPS et domaines continuent de fonctionner (même IP) ;
+- si un conteneur ne redémarre pas : `docker logs <conteneur>` ou onglet **Logs** dans Coolify, puis **Redeploy**.
+
+### 14.6 En cas de problème
+
+- Console Hetzner → serveur → **Snapshots** → **Restore** sur le snapshot pris en 14.1 pour revenir à l'état d'avant le rescale.
+- Le downgrade n'est pas possible en place : il faudrait recréer un serveur plus petit et migrer les données. Le CX43 est donc le palier recommandé pour héberger Supabase + cal.diy + les autres applications.
+
+### 14.7 Coût
+
+La facturation Hetzner est horaire avec plafond mensuel : après bascule, vous êtes facturé au tarif **CX43** (16,49 € HT/mois, hors IPv4 et backups) au prorata, au lieu du tarif CX22. La coupure dure typiquement 5 à 15 minutes.
 
 ---
 
