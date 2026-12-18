@@ -24,6 +24,7 @@
 13. [Ajouter les applications : Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Dub et Shlink](#13-ajouter-les-applications--supabase-umami-docuseal-excalidash-caldiy-dub-et-shlink)
 14. [Redimensionner le serveur CX22 vers CX43 sans perdre Coolify](#14-redimensionner-le-serveur-cx22-vers-cx43-sans-perdre-coolify)
 15. [Déployer une application avec Docker Compose et lui attribuer un domaine](#15-déployer-une-application-avec-docker-compose-et-lui-attribuer-un-domaine)
+16. [Sécuriser le serveur Hetzner et Coolify (pare-feu, SSH, sauvegardes)](#16-sécuriser-le-serveur-hetzner-et-coolify-pare-feu-ssh-sauvegardes)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -993,6 +994,170 @@ Coolify génère l'URL (ou utilise celle fournie), la rend visible dans **Enviro
 - **Application Git + Compose** : les domaines se configurent de la même façon dans **Domains** ; Coolify les ajoute via des labels proxy au déploiement.
 - **URL publique connue de l'application** (redirections OAuth, liens dans les emails) : renseignez-la explicitement dans les variables d'environnement (ex. `NEXT_PUBLIC_WEBAPP_URL=https://app.exemple.com`, `HOST=https://app.exemple.com`) en plus du domaine déclaré.
 - **Exemple concret (ExcaliDash)** : compose collé en **Docker Compose Empty** → **Domains → Add domain** → service `frontend`, URL `https://excalidash.exemple.com:8080` → Deploy. Le backend reste interne sur 8000.
+
+---
+
+## 16. Sécuriser le serveur Hetzner et Coolify (pare-feu, SSH, sauvegardes)
+
+### 16.1 Pare-feu : Hetzner Cloud Firewall (première couche, gratuit)
+
+Utilisez le **pare-feu réseau Hetzner** (console → **Firewalls** → **Create Firewall**) plutôt que UFW seul : il filtre avant que le trafic n'atteigne le serveur, et les ports publiés par Docker (`ports:` dans un compose) ne le contournent pas — contrairement à UFW qui laisse passer les ports Docker.
+
+Règles **Inbound** recommandées :
+
+| Protocole / Port | Source | Rôle |
+|---|---|---|
+| TCP 22 (SSH) | Votre IP publique `/32` (ou « Any » si IP dynamique, protégé par clé + fail2ban) | Administration SSH |
+| TCP 80 | `0.0.0.0/0`, `::/0` | Redirection HTTP → HTTPS (Let's Encrypt) |
+| TCP 443 | `0.0.0.0/0`, `::/0` | Applications HTTPS |
+| ICMP (option) | `0.0.0.0/0` | Ping / diagnostic |
+| **Tout le reste** | — | **Refusé** (dont 8000, 5432, 6379, etc.) |
+
+- **Outbound** : laissez autoriser (nécessaire pour `apt`, pulls Docker, SMTP, S3).
+- Appliquez le firewall au serveur (onglet **Servers** du firewall).
+- Vérifiez depuis l'extérieur : `nmap -Pn <IP>` ne doit montrer que 22, 80, 443.
+
+### 16.2 Protéger l'interface Coolify (port 8000)
+
+Le dashboard Coolify sur `http://<IP>:8000` ne doit pas rester ouvert au public (il contrôle tout Docker sur le serveur). Trois options :
+
+1. **Restreindre 8000 à votre IP** dans le firewall Hetzner (règle TCP 8000 → votre IP/32). Le plus simple.
+2. **Fermer 8000** et passer par un **tunnel SSH** :
+   ```bash
+   ssh -L 8000:127.0.0.1:8000 root@<IP>
+   ```
+   puis ouvrir `http://localhost:8000` depuis votre poste.
+3. **Mettre Coolify derrière HTTPS** : dans Coolify, renseignez **Instance's Domain** (ex. `https://coolify.exemple.com`, enregistrement DNS A préalable) pour que Traefik le serve avec Let's Encrypt, puis fermez 8000. (Un VPN type Tailscale/WireGuard fonctionne aussi très bien.)
+
+**Compte Coolify** : mot de passe long et unique, activez la 2FA (TOTP) si votre version la propose, ne partagez pas le compte admin (créez un utilisateur par personne), révoquez les sessions/invitations inutilisées.
+
+### 16.3 Durcir SSH
+
+Hetzner Cloud installe généralement une clé SSH avec `PasswordAuthentication no` — vérifiez :
+
+```bash
+sshd -T | grep -E 'passwordauthentication|permitrootlogin|kbdinteractive|pubkeyauthentication'
+```
+
+- **Créez un utilisateur non-root** avec `sudo` et testez-le **avant** de désactiver root :
+  ```bash
+  adduser deploy
+  usermod -aG sudo deploy
+  rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
+  # test dans un nouveau terminal (gardez la session actuelle ouverte) :
+  ssh deploy@<IP>
+  ```
+- **Fichier de durcissement** `/etc/ssh/sshd_config.d/99-hardening.conf` :
+  ```
+  PermitRootLogin no
+  PasswordAuthentication no
+  KbdInteractiveAuthentication no
+  PubkeyAuthentication yes
+  MaxAuthTries 3
+  X11Forwarding no
+  ```
+  Validez puis rechargez : `sudo sshd -t && sudo systemctl reload ssh`. Testez une nouvelle connexion avant de fermer la session courante.
+- **fail2ban** (utile surtout si 22 est ouvert à tous) :
+  ```bash
+  sudo apt install -y fail2ban
+  ```
+  `/etc/fail2ban/jail.local` :
+  ```ini
+  [sshd]
+  enabled = true
+  port = ssh
+  maxretry = 5
+  bantime = 1h
+  ```
+  puis `sudo systemctl enable --now fail2ban` et contrôle `sudo fail2ban-client status sshd`.
+- **Clé privée** protégée par phrase de passe ; supprimez les anciennes clés de votre compte Hetzner et n'ajoutez à `authorized_keys` que les clés utiles.
+- **Compte Hetzner** : activez la 2FA, utilisez des tokens API à portée minimale, supprimez serveurs/snapshots/IP inutilisés.
+
+### 16.4 Mises à jour et surface d'attaque
+
+- **Système** : activez les mises à jour de sécurité automatiques :
+  ```bash
+  sudo apt update && sudo apt upgrade -y
+  sudo apt install -y unattended-upgrades
+  sudo dpkg-reconfigure -plow unattended-upgrades
+  ```
+  Planifiez un reboot après les mises à jour de noyau (`needrestart` le signale).
+- **Coolify** : gardez Coolify à jour (Settings → Update), mais lisez les notes de version avant une montée majeure et faites une sauvegarde préalable.
+- **Applications** : mettez à jour volontairement les images (tags épinglés, ex. `umami:3.5.0`), pas de Watchtower qui met à jour à l'aveugle ; mettez à jour les services seulement après sauvegarde.
+- **Réseau des applis** : aucune section `ports:` dans les composes (tout passe par Traefik) ; bases et Redis restent internes. Ne montez jamais `/var/run/docker.sock` ni `privileged: true` dans un conteneur non fiable.
+- **HTTPS partout** : remplacez les URL `sslip.io` par vos domaines (Let's Encrypt automatique, redirection HTTP→HTTPS). Pour les applis avec login : changez les mots de passe par défaut (Umami `admin/umami`), créez les admins avec des mots de passe forts et uniques.
+- **Limites de ressources** : dans Coolify, onglet **Resource Limits** des services (RAM/CPU) pour éviter qu'une app (cal.diy, Supabase Edge Functions) fasse tomber tout le serveur par OOM.
+- **Stockage S3** : jeton limité au seul bucket de sauvegarde, bucket privé, chiffrement côté fournisseur activé, jamais réutilisé pour une application publique.
+
+### 16.5 Sauvegardes : appliquer la règle 3-2-1
+
+#### Ce qu'il faut sauvegarder
+
+1. **`/data/coolify/source/.env`** (contient `APP_KEY` et les clés internes de Coolify) → copie hors serveur, dans votre gestionnaire de mots de passe. Sans lui, la base Coolify restaurée peut être indéchiffrable.
+2. **La base interne Coolify** (`coolify-db`) et les **volumes Docker** des applications.
+3. **Les bases des applications** : PostgreSQL Coolify, Supabase (Postgres + Storage/MinIO), Umami, DocuSeal (`/data` ou Postgres), ExcaliDash (`backend-data` SQLite), cal.diy (Postgres + Redis), Shlink (`shlink-data`).
+
+#### Couches de sauvegarde recommandées
+
+| Couche | Ce que ça couvre | Fréquence | Coût |
+|---|---|---|---|
+| **S3 depuis Coolify** (section 10) : **Database → Backups → Add** | Bases gérées par Coolify (schéma SQL + restauration guidée) | Cron quotidien, ex. `0 3 * * *` | Stockage seul (R2/B2/S3, quelques centimes/mois) |
+| **Backups automatiques Hetzner** (option serveur, +20 % du prix) ou **Snapshots** manuels (0,0143 €/Go/mois) | Tout le disque : Coolify, `coolify-db`, volumes Compose, `.env` | Quotidien auto / avant toute mise à jour | ≈ 3,30 €/mois en CX43 pour les backups |
+| **Scripts pour les services Compose** (non couverts par le S3 Coolify) : `pg_dump` + archive de volumes envoyés sur S3/R2 via `rclone` | Bases et fichiers des stacks Compose (Supabase, cal.diy, ExcaliDash, DocuSeal, Shlink) | Quotidien/hebdo | Inclus |
+
+Exemple de script `/usr/local/bin/coolify-backup.sh` (à adapter aux noms de conteneurs donnés par `docker ps`) :
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+STAMP=$(date +%F-%H%M)
+DIR=/root/backups
+mkdir -p "$DIR"
+
+# Base interne Coolify
+docker exec coolify-db pg_dump -U coolify coolify | gzip > "$DIR/coolify-$STAMP.sql.gz"
+
+# Exemple base Postgres d'une stack Compose (remplacer le nom du conteneur)
+# docker exec <conteneur-postgres> pg_dump -U <user> <db> | gzip > "$DIR/<app>-$STAMP.sql.gz"
+
+# Exemple volume SQLite (ExcaliDash / Shlink / DocuSeal)
+# tar czf "$DIR/excalidash-$STAMP.tar.gz" -C /var/lib/docker/volumes/<nom-volume>/_data .
+
+# Envoi hors site (config rclone préalable : rclone config)
+rclone copy "$DIR" r2:mes-sauvegardes/hetzner --include "*.gz"
+
+# Rétention locale 7 jours
+find "$DIR" -type f -name "*.gz" -mtime +7 -delete
+```
+
+Cron `/etc/cron.d/coolify-backup` :
+```
+0 3 * * * root /usr/local/bin/coolify-backup.sh >> /var/log/coolify-backup.log 2>&1
+```
+
+#### Bonnes pratiques de sauvegarde
+
+- **Hors site** : une copie chez un autre fournisseur (Cloudflare R2, Backblaze B2, Scaleway…) pour survivre à un incident lié au compte/serveur Hetzner.
+- **Rétention** : règle de cycle de vie sur le bucket (ex. supprimer après 30/90 jours) et chiffrement ; pour les données sensibles, `rclone crypt` ou chiffrement au repos.
+- **Tester les restaurations** : restaurez un snapshot sur un serveur temporaire ou importez un dump dans un conteneur Postgres de test au moins 1–2 fois par an. Une sauvegarde non testée n'est pas une sauvegarde.
+- **Avant chaque opération risquée** (resize, mise à jour majeure, changement de compose) : snapshot Hetzner + backup S3 manuel.
+
+### 16.6 Surveillance et alertes
+
+- Configurez les **notifications Coolify** (Settings → Notifications : email, Discord, Telegram, Slack…) pour être averti des échecs de déploiement.
+- Gardez **Glances** (ou une supervision externe type Uptime Kuma sur le serveur) pour suivre CPU/RAM/disque et les redémarrages.
+- Surveillez l'espace disque (`df -h` / Glances) : 160 Go sur CX43, sature vite avec les images Docker et les logs (`docker system df`).
+- Testez régulièrement `docker ps` et les URLs publiques ; une alerte disque > 80 % évite les pannes.
+
+### 16.7 Checklist express
+
+- [ ] Firewall Hetzner : 22 (votre IP), 80, 443 seulement ; 8000 fermé ou restreint
+- [ ] SSH : clé uniquement, `PermitRootLogin no` avec utilisateur `sudo`, fail2ban
+- [ ] `unattended-upgrades` activé, Coolify à jour, images des apps épinglées et mises à jour
+- [ ] `.env` Coolify archivé hors serveur (gestionnaire de mots de passe)
+- [ ] Backups Hetzner activés + S3 Coolify configuré + script volumes/bases Compose vers R2/B2
+- [ ] Restauration testée au moins une fois
+- [ ] Notifications Coolify activées, mots de passe par défaut changés, HTTPS sur tous les domaines
 
 ---
 
