@@ -21,6 +21,7 @@
 10. [Activer les sauvegardes automatiques (S3)](#10-activer-les-sauvegardes-automatiques-s3)
 11. [Après la vidéo : bonnes pratiques pour la production](#11-après-la-vidéo--bonnes-pratiques-pour-la-production)
 12. [Récapitulatif express](#12-récapitulatif-express)
+13. [Ajouter les applications : Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Dub et Shlink](#13-ajouter-les-applications--supabase-umami-docuseal-excalidash-caldiy-dub-et-shlink)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -516,6 +517,296 @@ La vidéo est un tutoriel de démarrage : voici les compléments utiles avant d'
    (créer d'abord le stockage via S3 Storages → New Storage : AWS S3, Cloudflare R2, etc.)
    → Save
 ```
+
+---
+
+## 13. Ajouter les applications : Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Dub et Shlink
+
+Cette section complète le guide pour héberger six applications sur le même serveur Hetzner + Coolify : **Supabase**, **ExcaliDash**, **Dub (dub.link)**, **Umami**, **DocuSeal** et **cal.diy**. État du catalogue de services Coolify (vérifié en décembre 2026, dépôt `coollabsio/coolify`) :
+
+| Application | Déploiement dans Coolify | RAM estimée | Disque | Difficulté |
+|---|---|---|---|---|
+| Supabase | Template **Supabase** (Services) — 15 conteneurs | 2,5 – 4 Go | 5 – 10 Go | Facile (mais lourd) |
+| Umami | Template **Umami** (Umami 3.5.0 + Postgres 16) | 0,2 – 0,4 Go | < 1 Go | Très facile |
+| DocuSeal | Template **DocuSeal** (SQLite) ou **DocuSeal with Postgres** | 0,3 – 0,6 Go | ~1 Go + documents | Très facile |
+| ExcaliDash | Pas de template → **Docker Compose Empty** (recette officielle) | 0,2 – 0,4 Go | < 1 Go | Facile |
+| cal.diy | Pas de template actif (`calcom` masqué) → **Docker Compose / Git**, x86 uniquement | 1,5 – 2,5 Go | 4 – 6 Go | Difficile, édition communautaire |
+| Dub (dub.link) | **Non supporté** en Docker/Coolify (Vercel + Tinybird + Upstash + PlanetScale + R2) | — | — | À éviter en auto-hébergé |
+
+### 13.1 Préparer le serveur, le DNS et les sous-domaines
+
+#### Dimensionnement
+
+Le CX22 de la vidéo (2 vCPU / 4 Go / 40 Go) ne suffit pas : Supabase seul demande 4 Go minimum, et il faut ajouter le socle Coolify (≈ 1 Go) + les quatre autres applications. Plans Hetzner Cloud **Cost-Optimized** (prix HT/mois, Europe, 20 To de trafic inclus) :
+
+| Plan | vCPU / RAM / Disque NVMe | Prix HT/mois | Verdict |
+|---|---|---|---|
+| CX23 | 2 / 4 Go / 40 Go | 5,99 € | Insuffisant |
+| **CX33** | 4 / 8 Go / 80 Go | **8,99 €** | Minimum « juste » (Supabase + le reste, peu de marge) |
+| **CX43** | 8 / 16 Go / 160 Go | **16,49 €** | **Recommandé** pour les 5 applications + Coolify |
+| CX53 | 16 / 32 Go / 320 Go | 29,99 € | Confortable / trafic élevé |
+| CAX21 (Arm) | 4 / 8 Go / 80 Go | 10,99 € | Déconseillé (cal.diy amd64 uniquement) |
+| CAX31 (Arm) | 8 / 16 Go / 160 Go | 21,49 € | Plus cher que CX43 et Arm → à éviter |
+
+La gamme **Regular Performance** (CPX) est plus chère sans bénéfice ici (CPX32 8 Go : 30,49 € HT ; CPX42 16 Go : 59,49 € HT). La gamme a évolué depuis la vidéo (CX22 remplacé par CX23, tarifs revus) : vérifiez le prix affiché à la commande.
+
+**Passer du CX22 au CX43** : console Hetzner → serveur → **Power off** → onglet **Rescale / Resize** → choisir **CX43** → confirmer. Le disque est étendu, les données et Coolify sont conservées ; relancer le serveur. (Alternative : snapshot puis nouveau serveur.)
+
+#### Sous-domaines DNS
+
+Créez un enregistrement **A** par application, pointant vers l'IPv4 du serveur :
+
+| Sous-domaine (exemple) | Cible | Usage |
+|---|---|---|
+| `supabase.exemple.com` | IP du serveur | Passerelle Supabase (API + Studio) — port 8000 du conteneur Envoy |
+| `umami.exemple.com` | IP du serveur | Umami — port 3000 |
+| `docuseal.exemple.com` | IP du serveur | DocuSeal — port 3000 |
+| `excalidash.exemple.com` | IP du serveur | ExcaliDash — frontend port 8080 |
+| `cal.exemple.com` | IP du serveur | cal.diy — port 3000 |
+| `liens.exemple.com` | IP du serveur | Shlink (domaine des liens courts) — port 8080 |
+| `shlink.exemple.com` | IP du serveur | Console web Shlink — port 8080 |
+
+Sans nom de domaine, Coolify génère des URL `…sslip.io` : pratique pour tester, à remplacer en production. Coolify (Traefik + Let's Encrypt) délivre le certificat HTTPS automatiquement dès que le domaine pointe sur le serveur.
+
+#### Règles communes à tous les déploiements
+
+1. **Pare-feu** : n'ouvrir que 22 (SSH), 80 et 443 (web). Restreindre ou fermer 8000 (interface Coolify) après avoir sécurisé l'accès.
+2. **Ordre conseillé** : Umami → DocuSeal → ExcaliDash → Supabase → cal.diy (du plus léger au plus lourd).
+3. **Où se configure le domaine** : pour les templates, la variable `SERVICE_URL_<SERVICE>_<PORT>` (par ex. `SERVICE_URL_UMAMI_3000`) contient l'URL générée `…sslip.io`. Remplacez-la par `https://umami.exemple.com` dans **Environment Variables** avant **Deploy**, ou modifiez-la après coup dans onglet **Domains** / **Environment Variables** puis **Redeploy**. Les templates utilisent aussi des variables magiques générées par Coolify : `SERVICE_PASSWORD_*`, `SERVICE_USER_*`, `SERVICE_BASE64_*`, `SERVICE_FQDN_*` — ne les inventez pas, Coolify les remplit.
+4. **Emplacement** : projet → environnement **Production** → **+ New Resource** → catégorie **Services** (ou **Docker Based** pour ExcaliDash/cal.diy).
+5. **Vérification** : après **Deploy**, le panneau **Service Startup** montre les logs ; attendez le statut **Running** et les healthchecks verts. En cas d'échec : **Logs** du service.
+6. **Sauvegardes** : configurez d'abord un stockage S3 (voir section 10), puis sauvegardez les volumes/persistances et bases. Pour les services Compose, faites en plus des sauvegardes de volumes (S3/Snapshots Hetzner) ou un `pg_dump` planifié.
+
+---
+
+### 13.2 Supabase (template en un clic)
+
+Dans **New Resource → Services**, tapez `supabase` : le template **Supabase** (« The open source Firebase alternative ») demande Coolify **≥ 4.0.0-beta.228** (mettre Coolify à jour si nécessaire via **Settings → Update**).
+
+1. **+ New Resource → Services** → tapez `supabase` → choisissez **Supabase**.
+2. Coolify prépare la stack de **15 conteneurs** : `supabase-envoy` (passerelle API, port 8000), `supabase-studio`, `supabase-db` (Postgres 17), `supabase-auth`, `supabase-rest`, `realtime-dev`, `supabase-storage`, `supabase-minio` (Silo), `minio-createbucket`, `imgproxy`, `supabase-meta`, `supabase-edge-functions`, `supabase-supavisor`, `supabase-analytics` (Logflare), `supabase-vector`.
+3. **Environment Variables** :
+   - tous les secrets (mot de passe Postgres, JWT, clés anon/service_role, identifiants dashboard) sont générés automatiquement — ne les modifiez pas sauf besoin ;
+   - optionnel mais recommandé sur un serveur partagé : passez `FUNCTIONS_MEMORY_LIMIT` de sa valeur par défaut (`2g`) à `512m` pour éviter qu'Edge Functions réclame 2 Go.
+4. **Domaine** : remplacez l'URL du service `supabase-envoy` (`SERVICE_URL_SUPABASEENVOY_8000`) par `https://supabase.exemple.com`. Une seule URL publique suffit : elle sert de passerelle (API REST `/rest/v1`, Auth `/auth/v1`, Storage `/storage/v1`, Realtime `/realtime/v1`, Edge Functions `/functions/v1`, et Studio à la racine).
+5. Cliquez **Deploy**. Le démarrage est long (plusieurs minutes, 15 conteneurs). Suivez **Service Startup** jusqu'à **Running** avec healthchecks verts.
+6. Récupérez dans **Environment Variables** du service :
+   - **login dashboard** : `SERVICE_USER_ADMIN` / `SERVICE_PASSWORD_ADMIN` (valeurs injectées dans `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` d'Envoy) ;
+   - **URL publique** : `SERVICE_URL_SUPABASEENVOY` ;
+   - **clés API** : `SERVICE_SUPABASEANON_KEY` (clé `anon`, côté client) et `SERVICE_SUPABASESERVICE_KEY` (clé `service_role`, confidentielle, jamais dans un navigateur).
+7. Ouvrez `https://supabase.exemple.com` → page de connexion du Studio Dashboard → connectez-vous avec les identifiants ci-dessus.
+8. **Post-déploiement** :
+   - créez vos tables via le **Table Editor** / **SQL Editor** du Studio (ou migrations `supabase` CLI avec l'URL publique et la clé anon) ;
+   - ne publiez jamais le port Postgres 5432 : passez par la passerelle HTTPS ;
+   - **sauvegardes** : la base vit dans le service Compose. Faites un `pg_dump` planifié (cron sur le serveur, utilisateur `postgres`/mot de passe `SERVICE_PASSWORD_POSTGRES`) vers un bucket S3, et/ou des snapshots Hetzner ; sauvegardez aussi le volume Storage/MinIO ;
+   - **si la mémoire manque** : l'installation officielle minimale de Supabase exclut Logs & Analytics (Logflare/Vector). Le template Coolify les inclut ; en cas de manque de RAM sur CX33, réduisez `FUNCTIONS_MEMORY_LIMIT`, voire repartez du `docker-compose.yml` officiel Supabase (sans analytics) via **Docker Compose Empty**.
+9. **Mise à jour** : les versions d'images sont figées dans le template ; pour les faire évoluer, créez un nouveau service depuis le template mis à jour ou adaptez le compose (les volumes de données conservent la base).
+
+---
+
+### 13.3 Umami (template en un clic)
+
+Le template déploie `ghcr.io/umami-software/umami:3.5.0` + `postgres:16-alpine` (base `umami`), avec santé vérifiée sur `/api/heartbeat`.
+
+1. **+ New Resource → Services** → recherchez `umami` → choisissez **Umami**.
+2. Coolify génère automatiquement : `SERVICE_USER_POSTGRES`, `SERVICE_PASSWORD_POSTGRES`, `SERVICE_PASSWORD_64_UMAMI` (`APP_SECRET`), `POSTGRES_DB=umami`.
+3. **Domaine** : remplacez `SERVICE_URL_UMAMI_3000` par `https://umami.exemple.com`.
+4. **Deploy** → attendre **Running** (healthcheck vert).
+5. Ouvrez `https://umami.exemple.com` → connectez-vous avec le compte par défaut **`admin` / `umami`** → changez immédiatement le mot de passe (menu **Settings / Profile** — Umami 3.x peut imposer ce changement).
+6. **Settings → Websites → Add website** : nom (ex. `monsite`), domaine (ex. `exemple.com`). Copiez le script de suivi :
+   ```html
+   <script defer src="https://umami.exemple.com/script.js" data-website-id="<ID_AFFICHE>"></script>
+   ```
+   et collez-le dans le `<head>` de votre site. Vérifiez qu'une visite apparaît dans **Realtime / Dashboard**.
+7. **Sauvegardes** : volume `postgresql-data` + base `umami` (petite) ; sauvegarde S3 du volume ou `pg_dump` planifié.
+8. **Mise à jour** : tirez une version plus récente de l'image `umami-software/umami` dans le compose / redéployez.
+
+---
+
+### 13.4 DocuSeal (template en un clic)
+
+Deux templates disponibles : **DocuSeal** (image `docuseal/docuseal:3.3.6`, base SQLite dans le volume `/data`) et **DocuSeal with Postgres** (base `postgres:18-alpine`, recommandé pour un usage multi-utilisateurs ou volumineux).
+
+1. **+ New Resource → Services** → recherchez `docuseal` → choisissez **DocuSeal** (perso) ou **DocuSeal with Postgres** (équipe).
+2. Le template définit automatiquement `SERVICE_URL_DOCUSEAL_3000` et `HOST=${SERVICE_URL_DOCUSEAL}`.
+3. **Domaine** : remplacez `SERVICE_URL_DOCUSEAL_3000` par `https://docuseal.exemple.com`.
+4. **Deploy** → attendre **Running** (healthcheck `wget` sur le port 3000).
+5. Ouvrez l'URL : au premier lancement, **créez le compte administrateur** (le premier inscrit devient admin). Ajoutez ensuite vos utilisateurs et rôles.
+6. **Email (SMTP)** indispensable pour envoyer les demandes de signature : dans **Environment Variables**, ajoutez (valeurs selon votre fournisseur — Brevo, Resend, Mailgun… ont des paliers gratuits) :
+   ```text
+   SMTP_ADDRESS=smtp.brevo.com
+   SMTP_PORT=587
+   SMTP_USERNAME=<login>
+   SMTP_PASSWORD=<mot de passe SMTP>
+   SMTP_FROM=documents@exemple.com
+   ```
+   puis **Redeploy**. (Voir la page de configuration DocuSeal pour les variantes TLS/AUTH ; certains réglages sont aussi accessibles dans les paramètres de l'application.)
+7. **Modèles et signature** : **Templates → New** → importez un PDF (ou partez de zéro) → placez les champs (Signature, Nom, Date, Texte…, rôles des signataires) → **Save**. Envoyez ensuite une demande via le formulaire de soumission ou l'API ; les signataires reçoivent l'email, signent dans le navigateur, le PDF signé et les événements sont tracés.
+8. **Stockage / sauvegardes** : tout est dans le volume `/data` (base SQLite + PDF). Configurez une sauvegarde S3/snapshot du volume ; en version Postgres, sauvegardez en plus la base. Les documents restent privés (ne les stockez pas dans un bucket public).
+9. **Édition** : licence AGPL, édition Community gratuite ; certaines fonctions avancées (marque blanche, SMS, vérifications d'identité) nécessitent l'édition Pro payante. Les marques/couleurs de base restent configurables dans l'application.
+
+---
+
+### 13.5 ExcaliDash (Docker Compose Empty)
+
+ExcaliDash n'a pas de template Coolify, mais la doc officielle fournit une recette Coolify/Portainer prête à coller (v0.7.0 ; une v0.7.1 existe déjà sur GitHub — vérifiez sur la page Releases avant de figer les tags).
+
+1. **+ New Resource → Docker Based → Docker Compose Empty** (ou dans **New Resource**, cherchez « Docker Compose Empty »).
+2. Nommez la ressource `excalidash` et collez le compose suivant dans l'éditeur :
+
+```yaml
+services:
+  backend:
+    image: zimengxiong/excalidash-backend:0.7.0
+    init: true
+    environment:
+      DATABASE_PROVIDER: sqlite
+      DATABASE_URL: file:/app/prisma/dev.db
+      PORT: 8000
+      NODE_ENV: production
+      AUTH_MODE: local
+      FRONTEND_URL: ${SERVICE_URL_FRONTEND}
+      TRUST_PROXY: "1"
+      JWT_SECRET: ${SERVICE_PASSWORD_64_JWT}
+      CSRF_SECRET: ${SERVICE_PASSWORD_64_CSRF}
+    volumes:
+      - backend-data:/app/prisma
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://127.0.0.1:8000/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+  frontend:
+    image: zimengxiong/excalidash-frontend:0.7.0
+    environment:
+      - SERVICE_FQDN_FRONTEND_8080
+    depends_on:
+      - backend
+    restart: unless-stopped
+volumes:
+  backend-data:
+```
+
+3. Les secrets `${SERVICE_PASSWORD_64_JWT}` et `${SERVICE_PASSWORD_64_CSRF}` sont générés automatiquement par Coolify ; `${SERVICE_URL_FRONTEND}` est résolu à partir du domaine du frontend.
+4. **Environnement / Domaines** : le seul service exposé est **frontend** sur le port **8080** (nginx proxifie `/api/*` et `/socket.io/*` vers `backend:8000`, qui reste interne). Renseignez `SERVICE_FQDN_FRONTEND_8080=https://excalidash.exemple.com` ou, dans l'onglet **Domains**, associez `https://excalidash.exemple.com` à `frontend` port `8080`. **N'exposez jamais** le backend en 8000.
+5. **Deploy** → vérifiez que le healthcheck backend (`/health`) passe et que le frontend répond.
+6. Ouvrez `https://excalidash.exemple.com` : `AUTH_MODE=local` affiche la création de compte/connexion locale. Créez un compte, dessinez un tableau, rechargez la page pour vérifier la persistance (volume `backend-data`, fichier SQLite `/app/prisma/dev.db`).
+7. **Collaboration temps réel** : elle passe par Socket.IO via le frontend ; Traefik gère le WebSocket sans réglage supplémentaire grâce à `TRUST_PROXY=1` et à l'URL HTTPS correcte.
+8. **Sauvegardes** : sauvegardez le volume `backend-data` (S3/snapshot), c'est toute votre base. Pour une sauvegarde à chaud, arrêtez brièvement la stack ou copiez le fichier SQLite via le Terminal du conteneur.
+9. **Évolutions** : pour passer à Postgres, S3 ou OIDC plus tard, changez les variables d'environnement du backend selon la documentation ExcaliDash ; mettez à jour les tags d'images des deux services ensemble.
+
+---
+
+### 13.6 cal.diy (Docker Compose / Git — édition communautaire)
+
+**Avertissements** (README officiel) : cal.diy est l'édition communautaire open source (MIT) de Cal.com, avec tout le code commercial/entreprise retiré. Elle est **strictement recommandée pour un usage personnel, non-production** ; il n'y a pas de version hébergée. Les images sont **amd64 uniquement** : serveur x86 (CX/CPX) obligatoire, pas de CAX Arm. Le template Coolify `calcom` existe mais est **masqué** (`ignore: true`) et ne correspond pas à cal.diy : ne l'utilisez pas.
+
+La stack requiert 4 conteneurs : **Postgres 16**, **Redis**, **calcom** (web Next.js, port 3000) et **calcom-api** (API v2, port 80). Comptez 1,5 – 2,5 Go de RAM et 4 – 6 Go de disque (build compris).
+
+#### Étapes
+
+1. **Prérequis** : serveur CX43 ou plus, SMTP (Brevo/Resend), accès SSH possible. Générez les secrets sur votre poste ou via le Terminal Coolify :
+   ```bash
+   openssl rand -base64 32          # NEXTAUTH_SECRET
+   openssl rand -hex 32             # CALENDSO_ENCRYPTION_KEY (32 octets pour AES256)
+   npx web-push generate-vapid-keys # NEXT_PUBLIC_VAPID_PUBLIC_KEY + VAPID_PRIVATE_KEY
+   ```
+2. **Créer la ressource** : **+ New Resource → Public Repository** → URL `https://github.com/calcom/cal.diy` → branche `main` → **Build Pack : Docker Compose** → Base Directory `/` → Compose file `/docker-compose.yml` → **Continue**. (L'image web préconstruite `calcom.docker.scarf.sh/calcom/cal.diy` existe dans le compose ; l'API v2 nécessite un build depuis `apps/api/v2/Dockerfile`.)
+3. **Adapter le compose** (éditeur **Edit Compose**) :
+   - supprimez le service `studio` (Prisma Studio, inutile et risqué en production) ;
+   - supprimez les mappings `ports:` publics (calcom `3000:3000`, redis `127.0.0.1:6379:6379`, API `80:80`) : l'accès public passe par Traefik/Coolify, les autres services restent sur le réseau interne `stack` ;
+   - remplacez les identifiants en dur de la base (`unicorn_user` / `magical_password`) par des variables :
+     ```yaml
+     database:
+       environment:
+         POSTGRES_USER: ${SERVICE_USER_POSTGRES}
+         POSTGRES_PASSWORD: ${SERVICE_PASSWORD_POSTGRES}
+         POSTGRES_DB: calendso
+     ```
+   - construisez `DATABASE_URL` avec ces identifiants : `postgresql://${SERVICE_USER_POSTGRES}:${SERVICE_PASSWORD_POSTGRES}@database:5432/calendso` et reportez-la dans `DATABASE_URL`, `DATABASE_DIRECT_URL`, `DATABASE_READ_URL`, `DATABASE_WRITE_URL` ;
+   - supprimez `env_file: .env` et listez dans `environment:` de `calcom` et `calcom-api` les variables ci-dessous en `${...}` (elles viennent de l'onglet **Environment Variables** de Coolify) ;
+   - conservez les volumes `database-data` et `redis-data`.
+4. **Environment Variables Coolify** (tableau ci-dessous) : renseignez au minimum `NEXT_PUBLIC_WEBAPP_URL`, `NEXTAUTH_URL`, `NEXT_PUBLIC_API_V2_URL`, `NEXTAUTH_SECRET`, `CALENDSO_ENCRYPTION_KEY`, les clés VAPID et le SMTP.
+
+   | Variable | Valeur |
+   |---|---|
+   | `NEXT_PUBLIC_WEBAPP_URL` | `https://cal.exemple.com` |
+   | `NEXTAUTH_URL` | `https://cal.exemple.com` |
+   | `NEXT_PUBLIC_API_V2_URL` | `https://cal.exemple.com/api/v2` (ou sous-domaine dédié si vous exposez `calcom-api`) |
+   | `NEXTAUTH_SECRET` | `openssl rand -base64 32` |
+   | `CALENDSO_ENCRYPTION_KEY` | `openssl rand -hex 32` |
+   | `DATABASE_URL` / `DATABASE_DIRECT_URL` | `postgresql://…@database:5432/calendso` |
+   | `REDIS_URL` | `redis://redis:6379` |
+   | `NEXT_PUBLIC_VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | clés web-push générées |
+   | `CALCOM_TELEMETRY_DISABLED` | `1` |
+   | `EMAIL_FROM` | `cal@exemple.com` |
+   | `EMAIL_SERVER_HOST` / `EMAIL_SERVER_PORT` / `EMAIL_SERVER_USER` / `EMAIL_SERVER_PASSWORD` | réglages SMTP (Brevo, Resend…) |
+   | `SERVICE_USER_POSTGRES` / `SERVICE_PASSWORD_POSTGRES` | générées par Coolify (ou valeurs choisies) |
+
+5. **Domaine** : dans l'onglet **Domains**, associez `https://cal.exemple.com` au service **`calcom`**, port **3000** uniquement. (`calcom-api` reste interne ; l'API v2 est servie via la réécriture `/api/v2` du web app, `REWRITE_API_V2_PREFIX=true` dans le compose.)
+6. **Deploy** : le build du monorepo est **long** (souvent 10–30 min et gourmand en RAM/CPU). Points de vigilance connus par le README :
+   - le dépôt utilise des **sous-modules** (`git clone --recursive`) : si le build échoue sur un sous-module, clonez le dépôt en SSH avec `--recursive` puis construisez l'image sur le serveur ;
+   - une **base de données doit être disponible pendant le build** (build Next.js) ;
+   - `DOCKER_BUILDKIT=0 docker compose build calcom` est parfois requis (cf. README « Building from source with Docker »). Dans ce cas, construisez l'image manuellement en SSH et faites pointer un **Docker Compose Empty** vers l'image locale (`image: caldi/web:local` + `pull_policy: never`), ou utilisez l'image préconstruite pour `calcom`.
+7. **Premier démarrage** : ouvrez `https://cal.exemple.com` → un **assistant de configuration** crée le premier utilisateur. Si l'étape « Connect your Calendar » bloque, allez directement sur `https://cal.exemple.com/event-types` : les intégrations calendrier s'ajoutent plus tard dans **Settings → Integrations**. Vérifiez que la base est bien migrate/seedée (sinon suivez les commandes Prisma du README dans le Terminal du conteneur `calcom`).
+8. **Sauvegardes** : volume `database-data` (toute la base) + `redis-data` (cache) ; planifiez un `pg_dump` vers S3 ou un snapshot Hetzner avant chaque mise à jour.
+9. **Mise à jour** : sauvegarde → changement de commit/tag → Redeploy. Testez d'abord sur une copie si possible.
+10. **Limites** : édition communautaire, fonctions entreprise retirées, pas de support commercial ; pour un usage professionnel critique, préférez Cal.com hébergé ou on-prem enterprise.
+
+---
+
+### 13.7 Dub (dub.link) : non supporté — alternatives Dub Cloud et Shlink
+
+La documentation Dub indique explicitement que **Docker n'est pas supporté**. L'auto-hébergement officiel exige : **Vercel** (Next.js), **Tinybird** (ClickHouse pour l'analytique), **Upstash Redis + QStash**, **PlanetScale MySQL**, **Cloudflare R2 / AWS S3**, OAuth GitHub et un SMTP. Ce n'est pas déployable « tel quel » sur Hetzner + Coolify.
+
+#### Option A — Dub Cloud (recommandé si vous voulez Dub)
+
+- **Free** : 0 $ — 25 nouveaux liens/mois, 1 000 événements suivis/mois, 1 utilisateur, 3 domaines personnalisés, API, QR codes, usage commercial autorisé (fair use).
+- **Pro** : 30 $/mois (1 000 liens/mois, 50 000 événements, 10 domaines, 3 utilisateurs) ; **Business** : 90 $/mois (10 000 liens, 250 000 événements) ; essai 14 jours.
+
+#### Option B — Auto-hébergement officiel (coûteux et complexe)
+
+- PlanetScale MySQL : offre gratuite supprimée ; le moins cher ≈ **30 – 39 $/mois** (Neki PS-10, 1/8 vCPU, 1 Go).
+- Vercel Pro : **20 $/utilisateur/mois** en usage commercial (Hobby gratuit mais non commercial).
+- Tinybird, Upstash, R2 : paliers gratuits ou facturation à l'usage (quelques dollars/mois au début).
+- Total réaliste : **≥ 50 – 80 $/mois**, plus cher que Dub Pro, avec une pile hétérogène à maintenir. À réserver si un besoin de conformité impose l'auto-hébergement complet.
+
+#### Option C — Shlink dans Coolify (alternative 100 % auto-hébergée)
+
+Le template **Shlink** (liens courts + statistiques + API + QR codes) est dans le catalogue Coolify et tient dans quelques centaines de Mo. Moins riche que Dub (pas d'A/B testing, pas de ciblage géo/appareil), mais gratuit et intégré au serveur.
+
+1. **+ New Resource → Services** → recherchez `shlink` → **Shlink** (image `shlinkio/shlink:5.1.8` + console web `shlinkio/shlink-web-client:4.9.0`).
+2. Coolify génère la clé API initiale `SERVICE_BASE64_SHLINKAPIKEY` et définit `DEFAULT_DOMAIN=${SERVICE_FQDN_SHLINK}`.
+3. **Domaines** :
+   - `SERVICE_URL_SHLINK_8080` → `https://liens.exemple.com` (domaine court des liens générés) ;
+   - `SERVICE_URL_SHLINKWEB_8080` → `https://shlink.exemple.com` (console web, pré-configurée avec l'URL et la clé API du serveur).
+4. Dans **Environment Variables**, passez `IS_HTTPS_ENABLED=true` puis **Redeploy** pour que les liens générés soient en `https://` (le template le met à `false` par défaut).
+5. Ouvrez la console web `https://shlink.exemple.com` → créez vos liens, QR codes, tags ; consultez les statistiques de clics.
+6. **Sauvegardes** : volume `shlink-data` (base SQLite) ; ou basculez vers Postgres selon la doc Shlink.
+
+---
+
+### 13.8 Coûts mensuels récapitulatifs
+
+| Poste | Coût |
+|---|---|
+| Serveur CX43 (16 Go, 8 vCPU, 160 Go) — recommandé | 16,49 € HT |
+| IPv4 publique | ≈ 0,5 – 0,6 € HT |
+| Backups automatiques Hetzner (option, +20 %) | ≈ 3,30 € HT |
+| Domaines / SSL / Let's Encrypt | 0 € (hors achat du nom de domaine) |
+| Licences Supabase, Umami, DocuSeal (Community), ExcaliDash, cal.diy | 0 € |
+| SMTP (Brevo / Resend paliers gratuits) | 0 € |
+| Shlink (alternative à Dub) | 0 € (inclus) |
+| Dub Cloud (si retenu) | 0 € (Free) ou ≈ 28 € HT (~30 $) Pro/mois |
+
+**Total** : ≈ **17 – 20 € HT/mois** pour les 5 applications auto-hébergées + Coolify (≈ **20 – 24 € TTC** si TVA 20 % applicable à votre compte). Version économe **CX33 8 Go** : ≈ **9,5 – 11,5 € HT/mois**, mais peu de marge mémoire. Les prix Hetzner sont donnés hors TVA (la vidéo affichait 4,55 € TTC pour 3,79 € HT). Ajoutez le coût Dub Cloud uniquement si vous choisissez cette option à la place de Shlink.
 
 ---
 
