@@ -25,6 +25,7 @@
 14. [Redimensionner le serveur CX22 vers CX43 sans perdre Coolify](#14-redimensionner-le-serveur-cx22-vers-cx43-sans-perdre-coolify)
 15. [Déployer une application avec Docker Compose et lui attribuer un domaine](#15-déployer-une-application-avec-docker-compose-et-lui-attribuer-un-domaine)
 16. [Sécuriser le serveur Hetzner et Coolify (pare-feu, SSH, sauvegardes)](#16-sécuriser-le-serveur-hetzner-et-coolify-pare-feu-ssh-sauvegardes)
+17. [Sauvegarder et restaurer les données de chaque application](#17-sauvegarder-et-restaurer-les-données-de-chaque-application)
 - [Annexe — index des captures](#annexe--index-des-captures)
 
 ---
@@ -1158,6 +1159,251 @@ Cron `/etc/cron.d/coolify-backup` :
 - [ ] Backups Hetzner activés + S3 Coolify configuré + script volumes/bases Compose vers R2/B2
 - [ ] Restauration testée au moins une fois
 - [ ] Notifications Coolify activées, mots de passe par défaut changés, HTTPS sur tous les domaines
+
+---
+
+## 17. Sauvegarder et restaurer les données de chaque application
+
+Cette section détaille, application par application, où vivent les données déployées avec Coolify (Supabase, Umami, DocuSeal, ExcaliDash, cal.diy, Shlink…) et comment les sauvegarder puis les restaurer.
+
+### 17.1 Principes généraux
+
+Chaque application déployée par Coolify vit dans des **conteneurs Docker** avec des données réparties en deux familles :
+
+- **Bases PostgreSQL** → sauvegarde logique avec `pg_dump` (cohérente à chaud), restauration avec `pg_restore`/`psql` dans une base vide recréée.
+- **Volumes (SQLite, fichiers, MinIO)** → sauvegarde par archive `tar` du volume, idéalement **conteneur/appli arrêté** (surtout pour SQLite, pour éviter une copie incohérente).
+
+Deux règles d'or :
+
+1. **Sauvegarder aussi les variables d'environnement** de la ressource (Coolify → service → **Environment Variables**) : certaines clés chiffrent/décodent les données (`CALENDSO_ENCRYPTION_KEY`, secrets JWT, clés Supabase…).
+2. **Tester la restauration** dans un conteneur temporaire ou une instance neuve ; en cas de sinistre complet, le **snapshot/backup Hetzner** du disque reste le filet de sécurité le plus simple (restauration de tout le serveur).
+
+#### Identifier les conteneurs et volumes (noms générés par Coolify)
+
+```bash
+# Conteneurs : retrouver les noms réels (suffixés par l'identifiant Coolify)
+docker ps --format 'table {{.Names}}\t{{.Image}}'
+
+# Volumes montés dans un conteneur (nom du volume -> point de montage)
+docker inspect <conteneur> \
+  --format '{{range .Mounts}}{{.Type}} {{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}} -> {{.Destination}}{{println}}{{end}}'
+
+# Lister les volumes
+docker volume ls
+```
+
+Dans les commandes ci-dessous, `<conteneur>` désigne le nom exact (souvent préfixé/suffixé par Coolify) et les identifiants SQL sont lus depuis les variables d'environnement du conteneur lui-même.
+
+### 17.2 Supabase
+
+**Où sont les données :**
+
+- base PostgreSQL dans le conteneur **`supabase-db`** (volume **`supabase-db-data`**), avec deux bases : `postgres` (données utilisateur, schémas `auth`, `storage`…) et `_supabase` (métadonnées Supavisor) ;
+- fichiers Storage dans **`supabase-minio`** (volume **`supabase-minio-data`**) ;
+- fonctions Edge / snippets dans `volumes/functions` et `volumes/snippets` (montages liés au service Compose) ;
+- secrets : `SERVICE_PASSWORD_POSTGRES`, `SERVICE_PASSWORD_JWT`, `ANON_KEY`, `SERVICE_ROLE_KEY` (à conserver absolument).
+
+**Sauvegarde :**
+
+```bash
+STAMP=$(date +%F-%H%M)
+# 1) Dumps logiques des deux bases
+docker exec <supabase-db> sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U postgres -d postgres -Fc' > /root/backups/supabase-postgres-$STAMP.dump
+docker exec <supabase-db> sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U postgres -d _supabase -Fc' > /root/backups/supabase-supavisor-$STAMP.dump
+
+# 2) Volumes DB + Storage (arrêt bref de la stack pour un état cohérent)
+#    Récupérez les noms de volumes avec docker inspect sur supabase-db et supabase-minio
+docker stop <supabase-db> <supabase-minio>
+tar czf /root/backups/supabase-minio-$STAMP.tar.gz -C /var/lib/docker/volumes/<volume-minio>/_data .
+tar czf /root/backups/supabase-dbdata-$STAMP.tar.gz -C /var/lib/docker/volumes/<volume-db>/_data .
+docker start <supabase-db> <supabase-minio>
+```
+
+Sauvegardez aussi le dossier des fonctions Edge (`volumes/functions`) et les variables d'environnement du service.
+
+**Restauration — méthode 1 (recommandée, fidélité maximale) : volumes + env**
+
+1. Redéployez le template Supabase **avec les mêmes versions d'images et les mêmes secrets** (mêmes `SERVICE_PASSWORD_JWT`, `ANON_KEY`, etc., sinon les tokens/clés côté clients changent).
+2. Arrêtez la stack.
+3. Videz les volumes cibles puis extraidez les archives (`supabase-db-data`, `supabase-minio-data`) :
+   ```bash
+   docker run --rm -v <nouveau-volume-db>:/data -v /root/backups:/backup alpine sh -c 'rm -rf /data/* && tar xzf /backup/supabase-dbdata-<STAMP>.tar.gz -C /data'
+   docker run --rm -v <nouveau-volume-minio>:/data -v /root/backups:/backup alpine sh -c 'rm -rf /data/* && tar xzf /backup/supabase-minio-<STAMP>.tar.gz -C /data'
+   ```
+4. Démarrez la stack (ou **Redeploy**) et vérifiez : dashboard, tables, utilisateurs Auth, upload via Storage.
+
+**Restauration — méthode 2 (logique, pour migrer vers une stack neuve) :**
+
+1. Déployez une stack Supabase neuve et saine.
+2. Restaurez la base `postgres` dans le conteneur `supabase-db` :
+   ```bash
+   docker exec -i <supabase-db> \
+     sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore -U postgres -d postgres --no-owner --clean --if-exists --role=postgres' \
+     < /root/backups/supabase-postgres-<STAMP>.dump
+   ```
+   (sur une stack neuve, certains avertissements liés aux extensions Supabase sont normaux ; testez sur une copie avant la production).
+3. Restaurez le volume MinIO (fichiers Storage) comme ci-dessus.
+4. Remettez les mêmes secrets d'environnement, redémarrez et vérifiez.
+
+### 17.3 Umami
+
+**Où sont les données :** uniquement dans PostgreSQL (conteneur **`postgresql`** du service Umami, base `umami`) : sites, stats, utilisateurs. Aucun fichier persistant.
+
+**Sauvegarde :**
+
+```bash
+STAMP=$(date +%F-%H%M)
+docker exec <conteneur-postgres-umami> sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
+  > /root/backups/umami-$STAMP.dump
+```
+
+**Restauration :**
+
+```bash
+# 1) Recréer une base vide
+docker exec <conteneur-postgres-umami> sh -c \
+  'psql -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE);"'
+docker exec <conteneur-postgres-umami> sh -c \
+  'psql -U "$POSTGRES_USER" -d postgres -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\";"'
+# 2) Restaurer le dump
+docker exec -i <conteneur-postgres-umami> \
+  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --if-exists' \
+  < /root/backups/umami-<STAMP>.dump
+```
+
+Arrêtez le conteneur `umami` pendant l'opération, puis redémarrez ; l'image Umami applique ses migrations au démarrage si besoin. Les IDs de tracking et les dashboards sont conservés.
+
+### 17.4 DocuSeal
+
+**Où sont les données :**
+
+- version **SQLite** (template « DocuSeal ») : volume **`docuseal-data`** monté sur `/data` — base SQLite + documents PDF ;
+- version **avec Postgres** : base Postgres (dumps) **et** volume `/data` (fichiers).
+
+**Sauvegarde (SQLite) — stack arrêtée pour un état cohérent :**
+
+```bash
+STAMP=$(date +%F-%H%M)
+VOL=$(docker inspect <conteneur-docuseal> --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}')
+docker stop <conteneur-docuseal>
+docker run --rm -v "$VOL":/data -v /root/backups:/backup alpine \
+  tar czf /backup/docuseal-$STAMP.tar.gz -C /data .
+docker start <conteneur-docuseal>
+```
+
+(En version Postgres : ajoutez un `pg_dump` classique en complément.)
+
+**Restauration :**
+
+1. Redéployez le template avec la même image (le volume est recréé).
+2. Arrêtez le conteneur, videz le volume et extrayez l'archive :
+   ```bash
+   VOL=$(docker inspect <nouveau-conteneur-docuseal> --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}')
+   docker stop <nouveau-conteneur-docuseal>
+   docker run --rm -v "$VOL":/data -v /root/backups:/backup alpine \
+     sh -c 'rm -rf /data/* && tar xzf /backup/docuseal-<STAMP>.tar.gz -C /data'
+   docker start <nouveau-conteneur-docuseal>
+   ```
+3. Vérifiez : connexion admin, modèles existants, téléchargement d'un document signé.
+
+### 17.5 ExcaliDash
+
+**Où sont les données :** volume **`backend-data`** monté sur `/app/prisma` dans le conteneur backend (fichier SQLite `dev.db`). Aucune autre donnée (sauf stockage S3 optionnel si vous l'avez activé).
+
+**Sauvegarde :**
+
+```bash
+STAMP=$(date +%F-%H%M)
+VOL=$(docker inspect <conteneur-backend-excalidash> --format '{{range .Mounts}}{{if eq .Destination "/app/prisma"}}{{.Name}}{{end}}{{end}}')
+docker stop <conteneur-backend-excalidash>
+docker run --rm -v "$VOL":/app/prisma -v /root/backups:/backup alpine \
+  tar czf /backup/excalidash-$STAMP.tar.gz -C /app/prisma .
+docker start <conteneur-backend-excalidash>
+```
+
+**Restauration :**
+
+```bash
+VOL=$(docker inspect <nouveau-conteneur-backend> --format '{{range .Mounts}}{{if eq .Destination "/app/prisma"}}{{.Name}}{{end}}{{end}}')
+docker stop <nouveau-conteneur-backend>
+docker run --rm -v "$VOL":/app/prisma -v /root/backups:/backup alpine \
+  sh -c 'rm -rf /app/prisma/* && tar xzf /backup/excalidash-<STAMP>.tar.gz -C /app/prisma'
+docker start <nouveau-conteneur-backend>
+```
+
+Conservez les mêmes `JWT_SECRET`/`CSRF_SECRET` si vous restaurez sur une nouvelle instance (sinon les sessions existantes sont invalidées, sans perte de comptes ni de dessins).
+
+### 17.6 cal.diy
+
+**Où sont les données :**
+
+- base PostgreSQL : conteneur **`database`** (db `calendso`, volume **`database-data`**) — utilisateurs, événements, réservations, intégrations ;
+- Redis (`redis-data`) : cache/file d'attente, **non critique** (peut être recréé vide) ;
+- secrets critiques dans les variables d'environnement : **`CALENDSO_ENCRYPTION_KEY`** (chiffre les identifiants calendrier/visio stockés en base — sans elle, données indéchiffrables), `NEXTAUTH_SECRET`, clés VAPID.
+
+**Sauvegarde :**
+
+```bash
+STAMP=$(date +%F-%H%M)
+docker exec <conteneur-database> sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
+  > /root/backups/caldiy-$STAMP.dump
+```
+
+Sauvegardez aussi les variables d'environnement du service (au minimum `CALENDSO_ENCRYPTION_KEY`, `NEXTAUTH_SECRET`, les clés VAPID, le SMTP).
+
+**Restauration :**
+
+1. Redéployez la stack cal.diy (mêmes versions ou plus récentes) avec **les mêmes secrets**, notamment `CALENDSO_ENCRYPTION_KEY`.
+2. Recréez la base et restaurez :
+   ```bash
+   docker exec <conteneur-database> sh -c \
+     'psql -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE);"'
+   docker exec <conteneur-database> sh -c \
+     'psql -U "$POSTGRES_USER" -d postgres -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\";"'
+   docker exec -i <conteneur-database> \
+     sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --if-exists' \
+     < /root/backups/caldiy-<STAMP>.dump
+   ```
+3. Redémarrez `calcom` et `calcom-api` ; si la version a changé, suivez la procédure de migration Prisma du README. Vérifiez : connexion, types d'événements, réservations, intégrations.
+
+### 17.7 Shlink
+
+**Où sont les données :** volume **`shlink-data`** monté sur `/etc/shlink/data` (base SQLite avec liens, clés API et statistiques).
+
+**Sauvegarde / restauration** — même schéma que DocuSeal/ExcaliDash :
+
+```bash
+STAMP=$(date +%F-%H%M)
+VOL=$(docker inspect <conteneur-shlink> --format '{{range .Mounts}}{{if eq .Destination "/etc/shlink/data"}}{{.Name}}{{end}}{{end}}')
+docker stop <conteneur-shlink>
+docker run --rm -v "$VOL":/data -v /root/backups:/backup alpine \
+  tar czf /backup/shlink-$STAMP.tar.gz -C /data .
+docker start <conteneur-shlink>
+```
+
+Restauration : redéployer la stack, arrêter, vider le volume, extraire l'archive, redémarrer. Conservez la même clé API ou réutilisez celle enregistrée en base.
+
+### 17.8 Coolify lui-même (pour un sinistre complet)
+
+- **Base interne** : `docker exec coolify-db pg_dump -U coolify coolify | gzip > /root/backups/coolify-db-$(date +%F).sql.gz`
+- **Configuration** : `/data/coolify/source/.env` (contient `APP_KEY`) + `/data/coolify/` (clés, sources, données de services à bind mounts) → `tar czf coolify-data-$(date +%F).tar.gz /data/coolify`
+- **Tout le serveur** : backups automatiques ou snapshot Hetzner (couvre Coolify + `coolify-db` + volumes Docker + `.env`). Restauration propre : restaurer le snapshot sur un serveur neuf, vérifier, puis basculer le DNS.
+- Pour les bases créées via **Databases** dans Coolify, utilisez directement **Backups → Add** (S3) et **Import Backups** pour restaurer (section 10 du guide).
+
+### 17.9 Bonnes pratiques de restauration
+
+1. **Toujours déployer une stack saine d'abord** (mêmes images/compose, Coolify recrée conteneurs et volumes), puis injecter les données.
+2. **Arrêter les services qui écrivent** (appli, API) pendant la restauration d'un volume ou d'une base ; redémarrer ensuite et contrôler les logs.
+3. **Conserver les secrets d'environnement** : clés JWT, `CALENDSO_ENCRYPTION_KEY`, clés Supabase, clés de chiffrement DocuSeal… Sans elles, les données restaurées peuvent être illisibles ou les sessions/API cassées.
+4. **Tester les dumps** régulièrement dans un conteneur jetable :
+   ```bash
+   docker run --rm -d --name pg-test -e POSTGRES_PASSWORD=test postgres:16-alpine
+   docker exec -i pg-test pg_restore -U postgres -d postgres --no-owner < /root/backups/umami-<STAMP>.dump
+   docker exec pg-test psql -U postgres -c '\dt'
+   docker rm -f pg-test
+   ```
+   Pour SQLite : extraire l'archive dans un dossier temporaire et ouvrir le fichier avec `sqlite3` ou un outil graphique.
+5. **Automatiser** : un cron quotidien (script de la section 16) qui produit dumps + archives de volumes puis `rclone copy` vers R2/B2/S3, avec rétention 7–30 jours ; et un **snapshot Hetzner** avant toute mise à jour ou changement de compose.
 
 ---
 
